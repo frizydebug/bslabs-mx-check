@@ -7,7 +7,7 @@ import { probeDomain } from './probe-core.mjs';
 
 export function makeBulk(opts = {}) {
   const o = { from: opts.from, minPar: 4, maxPar: Number(opts.maxPar ?? 40), startPar: Number(opts.startPar ?? 10),
-    mxGapMs: Number(opts.mxGapMs ?? 5000), perSession: Number(opts.perSession ?? 10), perDomainDay: Number(opts.perDomainDay ?? 50) };
+    mxGapMs: Number(opts.mxGapMs ?? 5000), perSession: Number(opts.perSession ?? 10), perDomainDay: Number(opts.perDomainDay ?? 50), deadline: Date.now() + Number(opts.maxMinutes ?? 1e9) * 60000 };
   const domains = new Map();      // domain -> emails waiting
   const mxOf = new Map();         // domain -> mx host ('' = none)
   const mxNext = new Map();       // pool -> earliest next session time
@@ -65,6 +65,7 @@ export function makeBulk(opts = {}) {
   async function run(onResult, { forever = false } = {}) {
     const active = new Set();
     for (;;) {
+      if (!forever && !st.stopped && Date.now() > o.deadline) st.stopped = 'time limit: rest left unsure';
       if (!st.stopped) while (active.size < st.par) { const job = await pick(); if (!job) break; const p = exec(job, onResult).finally(() => active.delete(p)); active.add(p); }
       if (!forever && !active.size) {
         if (st.stopped || !queued()) return;
