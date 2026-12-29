@@ -6,11 +6,17 @@ import dns from 'node:dns/promises';
 import { probeDomain } from './probe-core.mjs';
 
 export function makeBulk(opts = {}) {
-  const o = { from: opts.from, minPar: 4, maxPar: Number(opts.maxPar ?? 30), startPar: Number(opts.startPar ?? 10),
+  const o = { from: opts.from, minPar: 4, maxPar: Number(opts.maxPar ?? 40), startPar: Number(opts.startPar ?? 10),
     mxGapMs: Number(opts.mxGapMs ?? 5000), perSession: Number(opts.perSession ?? 10), perDomainDay: Number(opts.perDomainDay ?? 50) };
   const domains = new Map();      // domain -> emails waiting
   const mxOf = new Map();         // domain -> mx host ('' = none)
-  const mxNext = new Map();       // mx host -> earliest next session time
+  const mxNext = new Map();       // pool -> earliest next session time
+  const poolBusy = new Map();     // pool -> sessions open now
+  const poolCap = new Map();      // pool -> current allowed concurrency (halves on pushback)
+  // Big providers take many connections; each still backs off by itself when it pushes back.
+  const BIG = [[/\.google(mail)?\.com$|^aspmx|googlemail/, 'google', 6, 1000], [/mail\.protection\.outlook\.com$/, 'microsoft', 8, 500],
+               [/hostinger\.com$/, 'hostinger', 3, 2000], [/titan\.email$/, 'titan', 3, 2000], [/zoho\./, 'zoho', 3, 2000], [/secureserver\.net$/, 'godaddy', 3, 2000]];
+  const poolOf = h => { for (const [re, name, cap, gap] of BIG) if (re.test(h)) return { pool: name, cap, gap }; return { pool: h, cap: 1, gap: o.mxGapMs }; };
   const mxBackoff = new Map();    // mx host -> current gap (grows on pushback)
   const perDay = new Map(); let day = '';
   const window = [];              // last sessions: 1 = pushed back, 0 = clean
@@ -33,12 +39,13 @@ export function makeBulk(opts = {}) {
       if (!q.length) { domains.delete(d); continue; }
       if ((perDay.get(d) ?? 0) >= o.perDomainDay) continue;
       const h = await mx(d);
-      if (h && (mxNext.get(h) ?? 0) > now) continue;
+      const P = h ? poolOf(h) : null;
+      if (P) { if (!poolCap.has(P.pool)) poolCap.set(P.pool, P.cap); if ((poolBusy.get(P.pool) ?? 0) >= poolCap.get(P.pool) || (mxNext.get(P.pool) ?? 0) > now) continue; }
       const room = o.perDomainDay - (perDay.get(d) ?? 0);
       const batch = q.splice(0, Math.min(o.perSession, room)); if (!q.length) domains.delete(d);
       perDay.set(d, (perDay.get(d) ?? 0) + batch.length);
-      if (h) mxNext.set(h, now + (mxBackoff.get(h) ?? o.mxGapMs));
-      return { d, h, batch };
+      if (P) { mxNext.set(P.pool, now + (mxBackoff.get(P.pool) ?? P.gap)); poolBusy.set(P.pool, (poolBusy.get(P.pool) ?? 0) + 1); }
+      return { d, h, P, batch };
     }
     return null;
   }
@@ -46,10 +53,11 @@ export function makeBulk(opts = {}) {
     st.running++; st.sessions++;
     let res = {}; try { res = await probeDomain(job.d, job.batch, o.from); } catch {}
     st.running--;
-    const allUnsure = !!job.h && job.batch.every(e => (res[e] ?? 'unsure') === 'unsure');
+    const P = job.P; if (P) poolBusy.set(P.pool, (poolBusy.get(P.pool) ?? 1) - 1);
+    const allUnsure = !!P && job.batch.every(e => (res[e] ?? 'unsure') === 'unsure');
     window.push(allUnsure ? 1 : 0); if (window.length > 40) window.shift();
-    if (allUnsure) { st.pushback++; mxBackoff.set(job.h, Math.min(10 * 60_000, (mxBackoff.get(job.h) ?? o.mxGapMs) * 3)); }
-    else if (job.h) mxBackoff.set(job.h, o.mxGapMs);
+    if (allUnsure) { st.pushback++; poolCap.set(P.pool, Math.max(1, Math.floor((poolCap.get(P.pool) ?? 1) / 2))); mxBackoff.set(P.pool, Math.min(10 * 60_000, (mxBackoff.get(P.pool) ?? P.gap) * 3)); }
+    else if (P) { mxBackoff.delete(P.pool); if ((poolCap.get(P.pool) ?? 1) < P.cap) poolCap.set(P.pool, (poolCap.get(P.pool) ?? 1) + 1); }
     for (const e of job.batch) { st.checked++; onResult(e, res[e] ?? 'unsure'); }
     adapt();
   }
