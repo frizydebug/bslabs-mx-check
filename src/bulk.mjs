@@ -1,0 +1,70 @@
+// Bulk mailbox checker (owner, 29 Dec: "checking the maximum allowed number of emails at once").
+// Many receiving mail servers in parallel, each with its own gap; several addresses of one domain share one connection.
+// Adaptive: concurrency rises while servers answer cleanly and halves when refusals/"try later" climb. No email is sent.
+// Same code runs in the Fly.io probe server and as a one-shot CLI (GitHub Actions from 1 Jan).
+import dns from 'node:dns/promises';
+import { probeDomain } from './probe-core.mjs';
+
+export function makeBulk(opts = {}) {
+  const o = { from: opts.from, minPar: 4, maxPar: Number(opts.maxPar ?? 30), startPar: Number(opts.startPar ?? 10),
+    mxGapMs: Number(opts.mxGapMs ?? 5000), perSession: Number(opts.perSession ?? 10), perDomainDay: Number(opts.perDomainDay ?? 50) };
+  const domains = new Map();      // domain -> emails waiting
+  const mxOf = new Map();         // domain -> mx host ('' = none)
+  const mxNext = new Map();       // mx host -> earliest next session time
+  const mxBackoff = new Map();    // mx host -> current gap (grows on pushback)
+  const perDay = new Map(); let day = '';
+  const window = [];              // last sessions: 1 = pushed back, 0 = clean
+  const st = { par: o.startPar, running: 0, sessions: 0, checked: 0, pushback: 0, stopped: '' };
+  const add = emails => { let n = 0; for (const e of emails) { const d = e.split('@')[1]; if (!d) continue; const q = domains.get(d) ?? []; if (!q.includes(e)) { q.push(e); n++; } domains.set(d, q); } return n; };
+  const queued = () => { let n = 0; for (const q of domains.values()) n += q.length; return n; };
+  async function mx(d) { if (!mxOf.has(d)) { try { mxOf.set(d, ((await dns.resolveMx(d)).sort((a, b) => a.priority - b.priority)[0]?.exchange ?? '').toLowerCase()); } catch { mxOf.set(d, ''); } } return mxOf.get(d); }
+  function adapt() {
+    if (window.length < 20) return;
+    const rate = window.reduce((a, b) => a + b, 0) / window.length;
+    if (rate >= 0.3) { st.par = Math.max(o.minPar, Math.floor(st.par / 2)); window.length = 0; }
+    else if (rate < 0.1 && st.par < o.maxPar) { st.par = Math.min(o.maxPar, st.par + 2); window.length = 0; }
+    if (st.sessions >= 60 && rate >= 0.75) st.stopped = 'most servers refusing: probe IP may be blocked';
+  }
+  // pick a domain whose mail server is free now
+  async function pick() {
+    const today = new Date().toISOString().slice(0, 10); if (today !== day) { day = today; perDay.clear(); }
+    const now = Date.now();
+    for (const [d, q] of domains) {
+      if (!q.length) { domains.delete(d); continue; }
+      if ((perDay.get(d) ?? 0) >= o.perDomainDay) continue;
+      const h = await mx(d);
+      if (h && (mxNext.get(h) ?? 0) > now) continue;
+      const room = o.perDomainDay - (perDay.get(d) ?? 0);
+      const batch = q.splice(0, Math.min(o.perSession, room)); if (!q.length) domains.delete(d);
+      perDay.set(d, (perDay.get(d) ?? 0) + batch.length);
+      if (h) mxNext.set(h, now + (mxBackoff.get(h) ?? o.mxGapMs));
+      return { d, h, batch };
+    }
+    return null;
+  }
+  async function exec(job, onResult) {
+    st.running++; st.sessions++;
+    let res = {}; try { res = await probeDomain(job.d, job.batch, o.from); } catch {}
+    st.running--;
+    const allUnsure = !!job.h && job.batch.every(e => (res[e] ?? 'unsure') === 'unsure');
+    window.push(allUnsure ? 1 : 0); if (window.length > 40) window.shift();
+    if (allUnsure) { st.pushback++; mxBackoff.set(job.h, Math.min(10 * 60_000, (mxBackoff.get(job.h) ?? o.mxGapMs) * 3)); }
+    else if (job.h) mxBackoff.set(job.h, o.mxGapMs);
+    for (const e of job.batch) { st.checked++; onResult(e, res[e] ?? 'unsure'); }
+    adapt();
+  }
+  // run until nothing more can be checked today (CLI) or forever (server)
+  async function run(onResult, { forever = false } = {}) {
+    const active = new Set();
+    for (;;) {
+      if (!st.stopped) while (active.size < st.par) { const job = await pick(); if (!job) break; const p = exec(job, onResult).finally(() => active.delete(p)); active.add(p); }
+      if (!forever && !active.size) {
+        if (st.stopped || !queued()) return;
+        const waiting = [...domains.keys()].filter(d => (perDay.get(d) ?? 0) < o.perDomainDay);
+        if (!waiting.length) return; // only domains at today's cap are left
+      }
+      await new Promise(r => setTimeout(r, active.size ? 200 : 1000));
+    }
+  }
+  return { add, run, queued, st, stop: why => { st.stopped = why; }, resume: () => { st.stopped = ''; window.length = 0; } };
+}

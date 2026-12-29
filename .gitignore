@@ -1,0 +1,9 @@
+*.enc
+*.json
+*.csv
+*.txt
+batches/
+results/
+data/
+.env*
+node_modules/
