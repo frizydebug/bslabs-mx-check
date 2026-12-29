@@ -6,6 +6,7 @@ on:
     inputs:
       batch: { description: "Batch id (letters, digits, - and _ only; never an address)", required: true }
       shards: { description: "Parallel jobs, 1-20 (each its own runner and IP)", required: false, default: "1" }
+      minutes: { description: "Time limit per job in minutes, 5-120", required: false, default: "15" }
 permissions:
   contents: read
 concurrency: { group: "mx-check-${{ inputs.batch }}", cancel-in-progress: false }
@@ -16,9 +17,10 @@ jobs:
     outputs: { list: "${{ steps.p.outputs.list }}" }
     steps:
       - id: p
-        env: { N: "${{ inputs.shards }}" }
+        env: { N: "${{ inputs.shards }}", M: "${{ inputs.minutes }}" }
         run: |
           echo "$N" | grep -Eq '^([1-9]|1[0-9]|20)$' || { echo "shards must be 1-20"; exit 1; }
+          echo "$M" | grep -Eq '^([5-9]|[1-9][0-9]|1[01][0-9]|120)$' || { echo "minutes must be 5-120"; exit 1; }
           echo "list=$(seq -s, 0 $((N-1)) | sed 's/^/[/; s/$/]/')" >> "$GITHUB_OUTPUT"
   check:
     needs: plan
@@ -50,7 +52,7 @@ jobs:
           git clone -q "git$(printf "\100")github.com:$DATA_REPO.git" "$RUNNER_TEMP/data"
           test -f "$RUNNER_TEMP/data/batches/$BATCH.enc" || { echo "batch not found"; exit 1; }
       - name: Check mailboxes (counts only in this log)
-        env: { CHECK_KEY: "${{ secrets.CHECK_KEY }}", PROBE_FROM: "${{ secrets.PROBE_FROM }}", SHARD: "${{ matrix.shard }}", SHARDS: "${{ inputs.shards }}" }
+        env: { CHECK_KEY: "${{ secrets.CHECK_KEY }}", PROBE_FROM: "${{ secrets.PROBE_FROM }}", SHARD: "${{ matrix.shard }}", SHARDS: "${{ inputs.shards }}", MAX_MINUTES: "${{ inputs.minutes }}" }
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/data/results"

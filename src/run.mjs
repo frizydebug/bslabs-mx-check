@@ -12,7 +12,7 @@ const bulk = makeBulk({ from, maxPar: process.env.MAX_PAR ?? 30, startPar: proce
 bulk.add(emails);
 const res = {}, t0 = Date.now();
 await bulk.run((e, r) => { res[e] = r; });
-for (const e of emails) if (!(e in res)) res[e] = 'unsure'; // not reached in time: stays held
+for (const e of emails) if (!(e in res)) res[e] = 'skipped'; // not reached in time: the engine sends it again later
 writeFileSync(outFile, seal(res));
 const n = r => Object.values(res).filter(x => x === r).length, min = (Date.now() - t0) / 60000;
-console.log(`shard ${SH + 1}/${N} | checked ${bulk.st.checked} of ${emails.length} | ok ${n('ok')} bad ${n('bad')} unsure ${n('unsure')} | ${min.toFixed(1)} min, ${Math.round(bulk.st.checked / Math.max(min, 0.01))}/min | parallel ${bulk.st.par}, pushback ${bulk.st.pushback}${bulk.st.stopped ? ' | STOPPED: ' + bulk.st.stopped : ''} | left ${bulk.queued()}`);
+console.log(`shard ${SH + 1}/${N} | checked ${bulk.st.checked} of ${emails.length} | ok ${n('ok')} bad ${n('bad')} unsure ${n("unsure")} skipped ${n("skipped")} | ${min.toFixed(1)} min, ${Math.round(bulk.st.checked / Math.max(min, 0.01))}/min | parallel ${bulk.st.par}, pushback ${bulk.st.pushback}${bulk.st.stopped ? ' | STOPPED: ' + bulk.st.stopped : ''} | left ${bulk.queued()}`);
